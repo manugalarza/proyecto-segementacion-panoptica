@@ -129,14 +129,70 @@ class ResNetFPNEncoder(nn.Module):
         return self.smooth(p2)
 
 
+class ResNet50FPNEncoder(nn.Module):
+    """ResNet-50 + torchvision FPN (added 2026-11-17), output at stride 8 like ResNetFPNEncoder.
+
+    ``init``:
+      * "coco": body AND FPN from torchvision's Mask R-CNN R50-FPN trained on COCO
+        (MaskRCNN_ResNet50_FPN_Weights.COCO_V1): features already trained for detection and
+        instance segmentation, not only for whole-image classification.
+      * "imagenet": same architecture, body from ImageNet (ResNet50_Weights.IMAGENET1K_V1),
+        FPN random. The control that separates "COCO pretraining" from "bigger backbone".
+      * None: random init (used when rebuilding from a checkpoint).
+    BatchNorm is frozen (torchvision's FrozenBatchNorm2d), as in the detection models; all
+    conv layers are trainable. The FPN level at stride 8 ('1', 256 channels) is projected to
+    ``out_channels`` with a new 3x3 conv, so the heads are unchanged. Input convention as in
+    ResNetFPNEncoder: BGR in [0, 1], normalized here.
+    """
+
+    def __init__(self, init: str | None = "coco", out_channels: int = 128):
+        super().__init__()
+        from torchvision.models.detection.backbone_utils import resnet_fpn_backbone
+
+        if init == "coco":
+            from torchvision.models.detection import MaskRCNN_ResNet50_FPN_Weights, maskrcnn_resnet50_fpn
+
+            bb = maskrcnn_resnet50_fpn(weights=MaskRCNN_ResNet50_FPN_Weights.COCO_V1,
+                                       trainable_backbone_layers=5).backbone
+        elif init == "imagenet":
+            from torchvision.models import ResNet50_Weights
+
+            bb = resnet_fpn_backbone(backbone_name="resnet50", weights=ResNet50_Weights.IMAGENET1K_V1,
+                                     trainable_layers=5)
+        elif init is None:
+            bb = resnet_fpn_backbone(backbone_name="resnet50", weights=None, trainable_layers=5)
+        else:
+            raise ValueError(f"Unknown init {init!r} (expected 'coco', 'imagenet' or None)")
+        self.body, self.fpn = bb.body, bb.fpn
+        self.proj = nn.Sequential(nn.Conv2d(256, out_channels, 3, padding=1), nn.ReLU(inplace=True))
+        self.out_channels = out_channels
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+    def backbone_parameters(self):
+        # pretrained parts (body and, with COCO, the FPN) get the encoder learning-rate multiplier
+        yield from self.body.parameters()
+        yield from self.fpn.parameters()
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        x = (images.flip(1) - self.mean) / self.std  # BGR -> RGB, ImageNet normalization
+        return self.proj(self.fpn(self.body(x))["1"])  # '1' = stride 8
+
+
+ENCODERS = ("placeholder", "resnet18", "resnet50_coco", "resnet50_imagenet")
+
+
 def build_encoder(name: str = "placeholder", resnet_weights: str | None = "imagenet") -> nn.Module:
     """``name`` is stored in every checkpoint's config so ``inference.load_model``
-    can rebuild the same architecture."""
+    can rebuild the same architecture. ``resnet_weights=None`` builds it without
+    downloading pretrained weights (the checkpoint holds them)."""
     if name == "placeholder":
         return FeatureEncoder()
     if name == "resnet18":
         return ResNetFPNEncoder(weights=resnet_weights)
-    raise ValueError(f"Unknown encoder {name!r} (expected 'placeholder' or 'resnet18')")
+    if name in ("resnet50_coco", "resnet50_imagenet"):
+        return ResNet50FPNEncoder(init=None if resnet_weights is None else name.split("_")[1])
+    raise ValueError(f"Unknown encoder {name!r} (expected one of {ENCODERS})")
 
 
 class PanopticFCN(nn.Module):
@@ -150,8 +206,18 @@ class PanopticFCN(nn.Module):
         num_thing_classes: int = 3,  # vehicle, building, road — see module docstring point 2
         kernel_dim: int = 64,
         encoder: nn.Module | None = None,
+        rel_coords: bool = False,
+        coord_scale: float = 16.0,
     ):
         super().__init__()
+        # rel_coords (added 2026-11-11): each instance kernel gets 4 extra weights applied to
+        # coordinates relative to its own center, (dx, dy, dx^2, dy^2) / coord_scale (feature
+        # cells). The quadratic terms let a kernel shape an elliptical prior around its object,
+        # so its mask no longer lights up on similar-looking objects elsewhere in the frame
+        # (same idea as the relative coordinates of CondInst / SOLO). The extra kernel channels
+        # start at zero, so training starts from the same function as without them.
+        self.rel_coords = rel_coords
+        self.coord_scale = coord_scale
         self.encoder = encoder or FeatureEncoder()
         feat_channels = self.encoder.out_channels
 
@@ -162,7 +228,11 @@ class PanopticFCN(nn.Module):
 
         self.stuff_head = nn.Conv2d(feat_channels, num_stuff_classes, kernel_size=1)
         self.thing_heatmap_head = nn.Conv2d(feat_channels, num_thing_classes, kernel_size=1)
-        self.kernel_head = nn.Conv2d(feat_channels, kernel_dim, kernel_size=1)
+        self.kernel_head = nn.Conv2d(feat_channels, kernel_dim + (4 if rel_coords else 0), kernel_size=1)
+        if rel_coords:
+            with torch.no_grad():
+                self.kernel_head.weight[kernel_dim:].zero_()
+                self.kernel_head.bias[kernel_dim:].zero_()
         self.mask_feature_head = nn.Sequential(
             nn.Conv2d(feat_channels, kernel_dim, kernel_size=3, padding=1),
             nn.ReLU(inplace=True),
@@ -177,6 +247,23 @@ class PanopticFCN(nn.Module):
             kernels=self.kernel_head(feats),
             mask_features=self.mask_feature_head(feats),
         )
+
+    def instance_mask_logits(self, kernels: torch.Tensor, mask_features: torch.Tensor,
+                             centers: torch.Tensor) -> torch.Tensor:
+        """kernels (n, Kc) read at the instance centers, mask_features (K, H, W),
+        centers (n, 2) as (row, col) in feature cells. Returns (n, H, W) mask logits."""
+        k = self.kernel_dim
+        logits = torch.einsum("nk,khw->nhw", kernels[:, :k], mask_features)
+        if self.rel_coords:
+            h, w = mask_features.shape[-2:]
+            ys = torch.arange(h, device=mask_features.device, dtype=mask_features.dtype).view(1, h, 1)
+            xs = torch.arange(w, device=mask_features.device, dtype=mask_features.dtype).view(1, 1, w)
+            c = centers.to(mask_features.dtype)
+            dy = (ys - c[:, 0].view(-1, 1, 1)) / self.coord_scale
+            dx = (xs - c[:, 1].view(-1, 1, 1)) / self.coord_scale
+            a = kernels[:, k:].view(-1, 4, 1, 1)
+            logits = logits + a[:, 0] * dx + a[:, 1] * dy + a[:, 2] * dx * dx + a[:, 3] * dy * dy
+        return logits
 
     def decode_instances(
         self,
@@ -215,9 +302,9 @@ class PanopticFCN(nn.Module):
             ys, xs, scores = ys[top_idx], xs[top_idx], top_scores
 
         mask_features = output.mask_features[0]  # (K, H', W')
-        instances = []
-        for y, x, score in zip(ys.tolist(), xs.tolist(), scores.tolist()):
-            kernel = output.kernels[0, :, y, x]  # (K,)
-            mask_logits = torch.einsum("k,khw->hw", kernel, mask_features)
-            instances.append((score, torch.sigmoid(mask_logits)))
-        return instances
+        if len(scores) == 0:
+            return []
+        kernels = output.kernels[0][:, ys, xs].T  # (n, Kc)
+        centers = torch.stack([ys, xs], dim=1)
+        masks = torch.sigmoid(self.instance_mask_logits(kernels, mask_features, centers))
+        return [(score, masks[i]) for i, score in enumerate(scores.tolist())]
