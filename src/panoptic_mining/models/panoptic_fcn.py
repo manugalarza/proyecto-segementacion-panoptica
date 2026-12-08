@@ -129,14 +129,70 @@ class ResNetFPNEncoder(nn.Module):
         return self.smooth(p2)
 
 
+class ResNet50FPNEncoder(nn.Module):
+    """ResNet-50 + torchvision FPN (added 2026-11-17), output at stride 8 like ResNetFPNEncoder.
+
+    ``init``:
+      * "coco": body AND FPN from torchvision's Mask R-CNN R50-FPN trained on COCO
+        (MaskRCNN_ResNet50_FPN_Weights.COCO_V1): features already trained for detection and
+        instance segmentation, not only for whole-image classification.
+      * "imagenet": same architecture, body from ImageNet (ResNet50_Weights.IMAGENET1K_V1),
+        FPN random. The control that separates "COCO pretraining" from "bigger backbone".
+      * None: random init (used when rebuilding from a checkpoint).
+    BatchNorm is frozen (torchvision's FrozenBatchNorm2d), as in the detection models; all
+    conv layers are trainable. The FPN level at stride 8 ('1', 256 channels) is projected to
+    ``out_channels`` with a new 3x3 conv, so the heads are unchanged. Input convention as in
+    ResNetFPNEncoder: BGR in [0, 1], normalized here.
+    """
+
+    def __init__(self, init: str | None = "coco", out_channels: int = 128):
+        super().__init__()
+        from torchvision.models.detection.backbone_utils import resnet_fpn_backbone
+
+        if init == "coco":
+            from torchvision.models.detection import MaskRCNN_ResNet50_FPN_Weights, maskrcnn_resnet50_fpn
+
+            bb = maskrcnn_resnet50_fpn(weights=MaskRCNN_ResNet50_FPN_Weights.COCO_V1,
+                                       trainable_backbone_layers=5).backbone
+        elif init == "imagenet":
+            from torchvision.models import ResNet50_Weights
+
+            bb = resnet_fpn_backbone(backbone_name="resnet50", weights=ResNet50_Weights.IMAGENET1K_V1,
+                                     trainable_layers=5)
+        elif init is None:
+            bb = resnet_fpn_backbone(backbone_name="resnet50", weights=None, trainable_layers=5)
+        else:
+            raise ValueError(f"Unknown init {init!r} (expected 'coco', 'imagenet' or None)")
+        self.body, self.fpn = bb.body, bb.fpn
+        self.proj = nn.Sequential(nn.Conv2d(256, out_channels, 3, padding=1), nn.ReLU(inplace=True))
+        self.out_channels = out_channels
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+    def backbone_parameters(self):
+        # pretrained parts (body and, with COCO, the FPN) get the encoder learning-rate multiplier
+        yield from self.body.parameters()
+        yield from self.fpn.parameters()
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        x = (images.flip(1) - self.mean) / self.std  # BGR -> RGB, ImageNet normalization
+        return self.proj(self.fpn(self.body(x))["1"])  # '1' = stride 8
+
+
+ENCODERS = ("placeholder", "resnet18", "resnet50_coco", "resnet50_imagenet")
+
+
 def build_encoder(name: str = "placeholder", resnet_weights: str | None = "imagenet") -> nn.Module:
     """``name`` is stored in every checkpoint's config so ``inference.load_model``
-    can rebuild the same architecture."""
+    can rebuild the same architecture. ``resnet_weights=None`` builds it without
+    downloading pretrained weights (the checkpoint holds them)."""
     if name == "placeholder":
         return FeatureEncoder()
     if name == "resnet18":
         return ResNetFPNEncoder(weights=resnet_weights)
-    raise ValueError(f"Unknown encoder {name!r} (expected 'placeholder' or 'resnet18')")
+    if name in ("resnet50_coco", "resnet50_imagenet"):
+        return ResNet50FPNEncoder(init=None if resnet_weights is None else name.split("_")[1])
+    raise ValueError(f"Unknown encoder {name!r} (expected one of {ENCODERS})")
 
 
 class PanopticFCN(nn.Module):

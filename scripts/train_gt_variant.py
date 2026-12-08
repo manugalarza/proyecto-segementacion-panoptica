@@ -64,7 +64,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=0, help="torch threads (0 = all cores).")
     ap.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoints in --out and start from scratch.")
-    ap.add_argument("--encoder", choices=["placeholder", "resnet18"], default="placeholder")
+    ap.add_argument("--encoder", choices=["placeholder", "resnet18", "resnet50_coco", "resnet50_imagenet"], default="placeholder")
     ap.add_argument("--resnet-weights", default="imagenet",
                     help="'imagenet' (torch hub cache / download) or a path to resnet18-f37072fd.pth")
     ap.add_argument("--encoder-lr-mult", type=float, default=None,
@@ -94,7 +94,7 @@ def main() -> None:
     if device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("--device cuda but torch.cuda.is_available() is False (check the CUDA build of torch)")
     num_workers = args.num_workers if args.num_workers is not None else (4 if device == "cuda" else 0)
-    encoder_lr_mult = args.encoder_lr_mult if args.encoder_lr_mult is not None else (0.1 if args.encoder == "resnet18" else 1.0)
+    encoder_lr_mult = args.encoder_lr_mult if args.encoder_lr_mult is not None else (0.1 if args.encoder != "placeholder" else 1.0)
     print(f"device={device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
     manifest = load_yolo_manifest(args.data)
     dataset = ManifestSegmentationDataset(manifest, split="train", class_split=DEFAULT_CLASS_SPLIT,
@@ -113,6 +113,12 @@ def main() -> None:
         print(f"Encoder: ResNet-18 + FPN, weights={args.resnet_weights}")
         if args.pretrained is not None:
             print("NOTE: --pretrained ignored with --encoder resnet18")
+            args.pretrained = None
+    elif args.encoder in ("resnet50_coco", "resnet50_imagenet"):
+        encoder = build_encoder(args.encoder)
+        print(f"Encoder: ResNet-50 + FPN, init={args.encoder.split('_')[1]}")
+        if args.pretrained is not None:
+            print("NOTE: --pretrained ignored with a ResNet-50 encoder")
             args.pretrained = None
     else:
         encoder = FeatureEncoder()
@@ -177,7 +183,7 @@ def main() -> None:
         "thing_pos_weight": thing_pos_weight,
         "pretrained": str(args.pretrained) if args.pretrained else None,
         "encoder": args.encoder,
-        "resnet_weights": args.resnet_weights if args.encoder == "resnet18" else None,
+        "resnet_weights": args.resnet_weights if args.encoder == "resnet18" else (args.encoder.split("_")[1] if args.encoder.startswith("resnet50") else None),
         "encoder_lr_mult": encoder_lr_mult,
         "stuff_target": f"masks: {args.masks}" if args.masks else "box rectangles",
         "heatmap_loss": args.heatmap_loss,

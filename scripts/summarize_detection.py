@@ -19,7 +19,7 @@ def main():
     if not files:
         raise SystemExit(f"No detection_summary.json under {root}")
     print(" | ".join(["run", "model", "frames", "mAP50", "CI95", "veh AP50", "bld AP50", "mac AP50",
-                      "veh+bld", "bld maxR", "bld R@c", "bld P@c"]))
+                      "veh+bld", "bld maxR", "bld R@c", "bld P@c", "mac maxR", "mac R@c"]))
     for p in files:
         d = json.loads(p.read_text(encoding="utf-8"))
         n = d["settings"].get("n_frames")
@@ -32,7 +32,8 @@ def main():
             print(" | ".join([p.parent.name, name, str(n), f(r.get("mAP50")), ci_s,
                               f(v.get("AP50")), f(b.get("AP50")), f(m.get("AP50")),
                               f(sum(shared) / len(shared)) if shared else "n/a",
-                              f(b.get("max_recall")), f(b.get(f"recall@conf{conf}")), f(b.get(f"precision@conf{conf}"))]))
+                              f(b.get("max_recall")), f(b.get(f"recall@conf{conf}")), f(b.get(f"precision@conf{conf}")),
+                              f(m.get("max_recall")), f(m.get(f"recall@conf{conf}"))]))
 
 
 if __name__ == "__main__":

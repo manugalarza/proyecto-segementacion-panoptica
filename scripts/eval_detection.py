@@ -177,7 +177,8 @@ def unique_frames(data: Path, split: str, label_source: str | None = None) -> li
         return images
     cid = {r["out_name"]: r["content_id"] for r in rows}
     if label_source:
-        allowed = {r["out_name"] for r in rows if r.get("label_source") == label_source}
+        sources = set(label_source.split(","))
+        allowed = {r["out_name"] for r in rows if r.get("label_source") in sources}
         images = [p for p in images if p.stem in allowed]
     seen, keep = set(), []
     for p in images:
@@ -325,7 +326,7 @@ def main():
     ap.add_argument("--classes", nargs="+", default=["vehicle", "building", "machinery"])
     ap.add_argument("--exclude", nargs="*", default=[], help="Class names dropped from GT and predictions")
     ap.add_argument("--label-source", default=None,
-                    help="Only frames whose manifest.csv label_source equals this (e.g. datos_v2)")
+                    help="Only frames whose manifest.csv label_source is in this comma list (e.g. datos_v2,etiquetas)")
     ap.add_argument("--conf", type=float, default=0.25, help="Fixed confidence for recall/precision")
     ap.add_argument("--score-floor", type=float, default=0.01, help="Lowest heatmap score decoded (Panoptic FCN)")
     ap.add_argument("--top-k", type=int, default=100)
